@@ -1,37 +1,74 @@
 #!/usr/bin/env python3
-"""Flattrade auto-login.
+"""Flattrade auto-login (unofficial).
 
-Fill in the credentials below, choose IPv4 or IPv6, then run:
+Copy .env.example to .env and fill in your values (or set environment variables):
+
+    FLATTRADE_USER_ID, FLATTRADE_PASSWORD, FLATTRADE_TOTP_KEY,
+    FLATTRADE_API_KEY, FLATTRADE_API_SECRET
+    FLATTRADE_USE_IPV6=1   (optional, default is IPv4)
 
     python flattrade_autologin.py
 
-Requires: pip install requests pyotp
+Requires: pip install -r requirements.txt
 
 If a token already exists for today, it is replaced automatically.
 
-WARNING: do not commit this file after filling in your credentials.
+WARNING: uses login endpoints that are not part of the documented API.
+Read the README before using it.
 """
 
 import hashlib
+import os
 import socket
+from pathlib import Path
+from typing import Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pyotp
 import requests
 import urllib3.util.connection as urllib3_connection
 
-# ==================== EDIT THESE ====================
-USER_ID = "YOUR_USER_ID"
-PASSWORD = "YOUR_PASSWORD"
-TOTP_KEY = "YOUR_TOTP_SECRET"   # base32 secret, not the 6-digit code
-API_KEY = "YOUR_API_KEY"
-API_SECRET = "YOUR_API_SECRET"
-
-USE_IPV6 = False                 # False = IPv4, True = IPv6
-# ====================================================
-
 AUTH_HOST = "https://authapi.flattrade.in"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+
+def load_dotenv() -> None:
+    """Load key=value pairs from .env if present, without overriding env vars."""
+    candidates = (Path.cwd() / ".env", Path(__file__).resolve().parent / ".env")
+    seen = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        for raw in resolved.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+
+
+def load_config() -> Tuple[str, str, str, str, str, bool]:
+    """Read and validate Flattrade credentials from .env or environment."""
+    load_dotenv()
+    user_id = os.getenv("FLATTRADE_USER_ID", "").strip()
+    password = os.getenv("FLATTRADE_PASSWORD", "")
+    totp_key = os.getenv("FLATTRADE_TOTP_KEY", "").strip()
+    api_key = os.getenv("FLATTRADE_API_KEY", "").strip()
+    api_secret = os.getenv("FLATTRADE_API_SECRET", "").strip()
+    use_ipv6 = os.getenv("FLATTRADE_USE_IPV6", "0").strip() == "1"
+    if not all((user_id, password, totp_key, api_key, api_secret)):
+        raise RuntimeError(
+            "Set FLATTRADE_USER_ID, FLATTRADE_PASSWORD, FLATTRADE_TOTP_KEY, "
+            "FLATTRADE_API_KEY and FLATTRADE_API_SECRET in .env or environment."
+        )
+    return user_id, password, totp_key, api_key, api_secret, use_ipv6
 
 
 def public_ip(family: int) -> str:
@@ -60,11 +97,12 @@ def as_json(resp: requests.Response, what: str) -> dict:
 
 
 def fresh_login() -> str:
-    family = socket.AF_INET6 if USE_IPV6 else socket.AF_INET
+    user_id, password, totp_key, api_key, api_secret, use_ipv6 = load_config()
+    family = socket.AF_INET6 if use_ipv6 else socket.AF_INET
     urllib3_connection.allowed_gai_family = lambda: family
 
     ip = public_ip(family)
-    print(f"Login IP: {ip} (IPv{6 if USE_IPV6 else 4})")
+    print(f"Login IP: {ip} (IPv{6 if use_ipv6 else 4})")
 
     auth = requests.Session()
     headers = {"User-Agent": UA, "Referer": "https://auth.flattrade.in/"}
@@ -75,10 +113,10 @@ def fresh_login() -> str:
 
         headers.update({"X-Forwarded-For": ip, "Content-Type": "application/json"})
         payload = {
-            "UserName": USER_ID,
-            "Password": hashlib.sha256(PASSWORD.encode()).hexdigest(),
-            "PAN_DOB": pyotp.TOTP(TOTP_KEY).now(),
-            "APIKey": API_KEY,
+            "UserName": user_id,
+            "Password": hashlib.sha256(password.encode()).hexdigest(),
+            "PAN_DOB": pyotp.TOTP(totp_key).now(),
+            "APIKey": api_key,
             "Sid": sid,
             "Source": "AUTHPAGE",
             "IP": ip,
@@ -112,11 +150,11 @@ def fresh_login() -> str:
                 headers=headers,
                 timeout=30,
                 json={
-                    "api_key": API_KEY,
+                    "api_key": api_key,
                     "request_code": code,
                     "ip": ip,
                     "api_secret": hashlib.sha256(
-                        (API_KEY + code + API_SECRET).encode()
+                        (api_key + code + api_secret).encode()
                     ).hexdigest(),
                 },
             ),
@@ -131,11 +169,10 @@ def fresh_login() -> str:
 
 
 if __name__ == "__main__":
-    values = (USER_ID, PASSWORD, TOTP_KEY, API_KEY, API_SECRET)
-    if any(not value or "YOUR_" in value for value in values):
-        raise SystemExit(
-            "Fill in USER_ID, PASSWORD, TOTP_KEY, API_KEY and API_SECRET at the top of this file."
-        )
+    try:
+        load_config()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc))
     try:
         token = fresh_login()
     except Exception as exc:
